@@ -177,7 +177,7 @@ class VerificationResult:
     target_probs: torch.Tensor
     accept_prefix_mask: torch.Tensor | None
     accepted_draft_tokens: int
-    next_token: torch.Tensor
+    next_token: torch.Tensor | None
     effective_proposal_length: int
     terminated_by_stop_token: bool = False
     committed_tokens: torch.Tensor | None = None
@@ -192,6 +192,7 @@ def verify_draft_tokens(
     past_key_values_target: DynamicCache,
     temperature: float,
     max_proposal_tokens: int,
+    remaining_tokens: int | None = None,
     current_token_ids: torch.Tensor | None = None,
     stop_token_ids: list[int] | None = None,
 ) -> VerificationResult:
@@ -275,7 +276,10 @@ def verify_draft_tokens(
             effective_proposal_length = eos_pos + 1
             terminated_by_stop_token = True
 
-    if 0 < draft_token_count and accepted_draft_tokens < draft_token_count:
+    # A terminal accepted prefix needs no residual or bonus token.
+    if terminated_by_stop_token or accepted_draft_tokens == remaining_tokens:
+        next_token = None
+    elif accepted_draft_tokens < draft_token_count:
         assert proposal.draft_probs is not None
         next_token = sample_residual(
             target_probs[:, accepted_draft_tokens, :],
@@ -284,13 +288,9 @@ def verify_draft_tokens(
     else:
         next_token = sample_from_probs(target_probs[:, -1:, :]).squeeze(1)
 
-    committed_tokens = torch.cat(
-        [
-            proposal.verify_input_ids[:, 1 : accepted_draft_tokens + 1],
-            next_token.unsqueeze(1),
-        ],
-        dim=1,
-    )
+    committed_tokens = proposal.verify_input_ids[:, 1 : accepted_draft_tokens + 1]
+    if next_token is not None:
+        committed_tokens = torch.cat([committed_tokens, next_token.unsqueeze(1)], dim=1)
 
     return VerificationResult(
         target_output=target_output,
@@ -322,7 +322,7 @@ def generate_decoding_sample(
 
     `init_context(initial_output, output_ids, position_ids, num_input_tokens)`
     builds the algorithm-specific state once after prefill. `propose(context,
-    output_ids, position_ids, start, stop_token_ids)` returns the next
+    output_ids, position_ids, start, stop_token_ids, max_draft_tokens)` returns the next
     DraftProposal. `update(context, verification)` advances the state when the
     loop continues. `post_verify` is an optional diagnostic hook called after
     every verification (used for confidence calibration).
@@ -332,7 +332,26 @@ def generate_decoding_sample(
 
     device = input_ids.device
     num_input_tokens = input_ids.shape[1]
+    if max_new_tokens < 0:
+        raise ValueError("max_new_tokens must be non-negative")
     max_length = num_input_tokens + int(max_new_tokens)
+    acceptance_lengths: list[int] = []
+    proposal_lengths: list[int] = []
+    accepted_draft_lengths: list[int] = []
+
+    def finish(ids: torch.Tensor) -> SimpleNamespace:
+        return SimpleNamespace(
+            output_ids=ids,
+            num_input_tokens=num_input_tokens,
+            num_output_tokens=ids.shape[1] - num_input_tokens,
+            acceptance_lengths=acceptance_lengths,
+            proposal_lengths=proposal_lengths,
+            accepted_draft_lengths=accepted_draft_lengths,
+            verify_count=len(proposal_lengths),
+        )
+
+    if max_new_tokens == 0:
+        return finish(input_ids)
 
     output_ids = torch.empty(
         (1, max_length + max_proposal_tokens + 1),
@@ -357,23 +376,9 @@ def generate_decoding_sample(
     )
 
     start = input_ids.shape[1]
-    acceptance_lengths: list[int] = []
-    proposal_lengths: list[int] = []
-    accepted_draft_lengths: list[int] = []
-
-    initial_token = output_ids[:, num_input_tokens : num_input_tokens + 1]
-    if has_stop_token(initial_token, stop_token_ids):
-        output_ids = output_ids[:, : num_input_tokens + 1]
-        output_ids = trim_output_ids(output_ids, num_input_tokens, stop_token_ids)
-        return SimpleNamespace(
-            output_ids=output_ids,
-            num_input_tokens=num_input_tokens,
-            num_output_tokens=output_ids.shape[1] - num_input_tokens,
-            acceptance_lengths=acceptance_lengths,
-            proposal_lengths=proposal_lengths,
-            accepted_draft_lengths=accepted_draft_lengths,
-            verify_count=0,
-        )
+    initial_token = output_ids[:, start : start + 1]
+    if max_new_tokens == 1 or has_stop_token(initial_token, stop_token_ids):
+        return finish(output_ids[:, : start + 1])
 
     context = init_context(
         initial_output=output,
@@ -382,13 +387,17 @@ def generate_decoding_sample(
         num_input_tokens=num_input_tokens,
     )
 
-    while start < max_length:
+    # start indexes the last generated token (prefill already produced one).
+    while start + 1 < max_length:
+        remaining_tokens = max_length - start - 1
+        max_draft_tokens = min(max_proposal_tokens, remaining_tokens)
         proposal = propose(
             context=context,
             output_ids=output_ids,
             position_ids=position_ids,
             start=start,
             stop_token_ids=stop_token_ids,
+            max_draft_tokens=max_draft_tokens,
         )
         verification = verify_draft_tokens(
             target_model=target_model,
@@ -397,48 +406,28 @@ def generate_decoding_sample(
             start=start,
             past_key_values_target=past_key_values_target,
             temperature=temperature,
-            max_proposal_tokens=max_proposal_tokens,
+            max_proposal_tokens=max_draft_tokens,
+            remaining_tokens=remaining_tokens,
             current_token_ids=output_ids[:, start : start + 1],
             stop_token_ids=stop_token_ids,
         )
         if post_verify is not None:
             post_verify(proposal, verification)
 
-        proposal_lengths.append(int(verification.effective_proposal_length))
-        accepted_draft_tokens = int(verification.accepted_draft_tokens)
-        accepted_draft_lengths.append(accepted_draft_tokens)
-
-        output_ids[:, start : start + accepted_draft_tokens + 1] = (
-            proposal.verify_input_ids[:, : accepted_draft_tokens + 1]
-        )
-
-        if verification.terminated_by_stop_token:
-            acceptance_lengths.append(accepted_draft_tokens)
-            start += accepted_draft_tokens
-            past_key_values_target.crop(start)
+        proposal_lengths.append(verification.effective_proposal_length)
+        accepted_draft_lengths.append(verification.accepted_draft_tokens)
+        committed_tokens = verification.committed_tokens
+        assert committed_tokens is not None
+        committed_length = committed_tokens.shape[1]
+        output_ids[:, start + 1 : start + 1 + committed_length] = committed_tokens
+        acceptance_lengths.append(committed_length)
+        start += committed_length
+        if start + 1 == max_length or has_stop_token(committed_tokens, stop_token_ids):
             break
-
-        output_ids[:, start + accepted_draft_tokens + 1] = verification.next_token
-        new_token_ids = output_ids[:, start + 1 : start + accepted_draft_tokens + 2]
-        acceptance_lengths.append(accepted_draft_tokens + 1)
-        start += accepted_draft_tokens + 1
         past_key_values_target.crop(start)
         update(context, verification)
 
-        if has_stop_token(new_token_ids, stop_token_ids):
-            break
-
-    output_ids = output_ids[:, : min(start + 1, max_length)]
-    output_ids = trim_output_ids(output_ids, num_input_tokens, stop_token_ids)
-    return SimpleNamespace(
-        output_ids=output_ids,
-        num_input_tokens=num_input_tokens,
-        num_output_tokens=output_ids.shape[1] - num_input_tokens,
-        acceptance_lengths=acceptance_lengths,
-        proposal_lengths=proposal_lengths,
-        accepted_draft_lengths=accepted_draft_lengths,
-        verify_count=len(proposal_lengths),
-    )
+    return finish(output_ids[:, : start + 1])
 
 
 class BaseEvaluator:
