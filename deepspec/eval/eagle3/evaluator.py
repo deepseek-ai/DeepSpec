@@ -102,6 +102,7 @@ class Qwen3Eagle3Evaluator(BaseEvaluator):
         output_ids: torch.Tensor,
         position_ids: torch.Tensor,
         start: int,
+        max_draft_tokens: int,
         stop_token_ids: list[int] | None = None,
     ) -> DraftProposal:
         # Adapted from SpecForge/eval/eval.py Eagle3 draft proposal loop.
@@ -113,7 +114,7 @@ class Qwen3Eagle3Evaluator(BaseEvaluator):
         proposal_hidden = context.draft_hidden
         next_position = start
 
-        for _ in range(self.max_proposal_tokens):
+        for _ in range(max_draft_tokens):
             draft_logits = self.draft_model.compute_logits(proposal_hidden)
             draft_logits_list.append(draft_logits)
             next_token = sample_tokens(

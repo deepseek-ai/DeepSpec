@@ -103,6 +103,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
         output_ids: torch.Tensor,
         position_ids: torch.Tensor,
         start: int,
+        max_draft_tokens: int,
         stop_token_ids: list[int] | None = None,
     ) -> DraftProposal:
         model = self.draft_model
@@ -126,7 +127,7 @@ class Qwen3DSparkEvaluator(BaseEvaluator):
             model=model,
             draft_input_ids=draft_input_ids,
             block_hidden=block_hidden,
-            block_size=self.max_proposal_tokens,
+            block_size=max_draft_tokens,
             temperature=float(self.args.temperature),
             confidence_threshold=float(self.args.confidence_threshold),
         )
