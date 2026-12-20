@@ -318,13 +318,16 @@ def convert_dataset(spec: DatasetSpec, args: argparse.Namespace) -> tuple[Path, 
     count = 0
     with output_path.open("w", encoding="utf-8") as handle:
         for row_number, row in enumerate(iter_dataset_rows(spec, args), start=1):
-            if args.max_rows is not None and count >= args.max_rows:
+            if args.max_rows is not None and args.max_rows <= 0:
                 break
 
             turns = spec.format_turns(row)
             validate_turns(turns, row_number)
             handle.write(json.dumps({"turns": turns}, ensure_ascii=False) + "\n")
             count += 1
+            # Fetching the next row can open a new dataset shard.
+            if count == args.max_rows:
+                break
 
     return output_path, count
 
