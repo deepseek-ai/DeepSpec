@@ -5,7 +5,8 @@ Usage:
         --output-path /tmp/gsm8k.jsonl
 
 By default, the converter writes to eval_datasets/ and raises an error when the
-target JSONL file already exists.
+target JSONL file already exists. If conversion fails, the converter tries to
+remove its incomplete output so the same path can be retried.
 
 Supported datasets:
 
@@ -33,9 +34,12 @@ from __future__ import annotations
 
 import argparse
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TextIO
 
 
 DEFAULT_OUTPUT_ROOT = Path(__file__).resolve().parent
@@ -308,6 +312,27 @@ def validate_turns(turns: list[str], row_number: int) -> None:
             raise ValueError(f"row {row_number} produced an invalid turn: {turn!r}")
 
 
+@contextmanager
+def _open_output(path: Path) -> Iterator[TextIO]:
+    # Only clean up after exclusive creation succeeds. Close before unlinking on Windows.
+    created = None
+    handle = path.open("x", encoding="utf-8")
+    try:
+        with handle:
+            created = os.fstat(handle.fileno())
+            yield handle
+    except BaseException as error:
+        try:
+            # Leave a different file alone if the output was moved or replaced.
+            if created is not None and os.path.samestat(created, path.stat()):
+                path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as cleanup_error:
+            raise error from cleanup_error
+        raise
+
+
 def convert_dataset(spec: DatasetSpec, args: argparse.Namespace) -> tuple[Path, int]:
     output_path = resolve_output_path(spec, args)
     if output_path.exists():
@@ -316,7 +341,7 @@ def convert_dataset(spec: DatasetSpec, args: argparse.Namespace) -> tuple[Path, 
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
     count = 0
-    with output_path.open("w", encoding="utf-8") as handle:
+    with _open_output(output_path) as handle:
         for row_number, row in enumerate(iter_dataset_rows(spec, args), start=1):
             if args.max_rows is not None and count >= args.max_rows:
                 break
