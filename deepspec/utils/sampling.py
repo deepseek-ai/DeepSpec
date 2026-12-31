@@ -37,10 +37,10 @@ def sample_residual(
 ) -> torch.Tensor:
     residual = torch.clamp(target_probs - draft_probs, min=0.0)
     residual_mass = residual.sum(dim=-1, keepdim=True)
-    if torch.any(residual_mass <= 1e-8):
-        residual = torch.where(residual_mass <= 1e-8, target_probs, residual)
-        residual_mass = residual.sum(dim=-1, keepdim=True)
-    residual = residual / residual_mass.clamp_min(1e-8)
+    # Even a very small positive residual defines the conditional draw.
+    # Fall back only on rows with no residual support.
+    residual = torch.where(residual_mass == 0, target_probs, residual)
+    residual = residual / residual.sum(dim=-1, keepdim=True)
     return sample_from_probs(residual.unsqueeze(1)).squeeze(1)
 
 
