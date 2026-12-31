@@ -248,10 +248,12 @@ def verify_draft_tokens(
         selected_draft_probs = gather_token_probs(
             proposal.draft_probs,
             proposed_tokens,
-        ).clamp_min(1e-8)
-        accept_prob = torch.clamp(
-            selected_target_probs / selected_draft_probs,
-            max=1.0,
+        )
+        # Preserve min(target, draft) as the accepted mass even for rare
+        # proposals. A zero-mass proposal is outside the draft's support.
+        overlap = torch.minimum(selected_target_probs, selected_draft_probs)
+        accept_prob = overlap / selected_draft_probs.masked_fill(
+            selected_draft_probs == 0, 1.0
         )
         accept_mask = (torch.rand_like(accept_prob) < accept_prob).to(torch.int64)
         accept_prefix_mask = accept_mask.cumprod(dim=1)
